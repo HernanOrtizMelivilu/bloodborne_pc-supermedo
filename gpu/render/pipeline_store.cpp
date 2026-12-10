@@ -361,10 +361,10 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
 
 namespace {
 /// The cache's header: a tag and the versions; the device profile follows.
-constexpr std::array<u32, 4> CacheVersions{0x42425043u, PipelineStore::ShaderBinaryVersion,
+const std::array<u32, 4> CacheVersions{0x42425043u, PipelineStore::ShaderBinaryVersion,
                                            PipelineStore::ShaderMetaVersion,
                                            PipelineStore::PipelineKeyVersion};
-constexpr size_t HeaderSize = sizeof(CacheVersions);
+constexpr size_t HeaderSize = 4 * sizeof(u32);
 } // namespace
 
 void PipelineCache::SaveProfile() {

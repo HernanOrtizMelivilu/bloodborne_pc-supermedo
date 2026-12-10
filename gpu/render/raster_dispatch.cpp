@@ -569,6 +569,14 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
     });
+    // BB_GPU_PROFILE: what comes after a dispatch until the next mark (barriers, CP copies, waits,
+    // label writes) as a segment of its own. It counted as the dispatch's time: cs a954e79d, one
+    // group of a few loop turns, showed 0.1-1.9 ms a frame (2026-12-03).
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->Mark(cs.pgm_hash ^ 0xAF7E'D15Aull, [&] {
+            return fmt::format("(after cs {:016x}: until the next mark)", cs.pgm_hash);
+        });
+    }
 
     if (skip_barriers) {
         bound_buffers.clear(); // no write marks: the draws after it wait for nothing
@@ -618,6 +626,10 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     scheduler.EndRendering();
+    // BB_GPU_PROFILE: indirect dispatches had no mark, their time went to the label before them
+    // (the dispatch before, 2026-12-03); the group count check and the dispatch apart.
+    auto* const profiler = GpuProfiler::Get();
+    const u64 profile_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
     // Group counts checked on the GPU first (vk_indirect_guard.h); recorded before the
     // pipeline's bindings, which the check's own pipeline would disturb.
     vk::Buffer args = buffer->Handle();
@@ -626,7 +638,15 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         if (!indirect_guard) {
             indirect_guard = std::make_unique<IndirectGuard>(instance, scheduler);
         }
+        if (profiler) {
+            profiler->Mark(0x1D6A'0000ull, [] { return std::string{"indirect group count check"}; });
+        }
         std::tie(args, args_offset) = indirect_guard->CheckArgs(*buffer, base);
+    }
+    if (profiler) {
+        profiler->Mark(profile_hash ^ 0x1D15'D15Aull, [&] {
+            return fmt::format("dispatch indirect cs {:016x}", profile_hash);
+        });
     }
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});

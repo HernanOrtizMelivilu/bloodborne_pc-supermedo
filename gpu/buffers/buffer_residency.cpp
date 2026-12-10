@@ -51,6 +51,8 @@
 #include "common/signal_context.h"
 #include "core/signals.h"
 #include <vk_mem_alloc.h>
+#include <tuple>
+#include <xxhash.h>
 #include "buffers/buffer_cache_internal.h"
 
 namespace VideoCore {
@@ -897,7 +899,68 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlaceUncached(V
     return std::pair<const Buffer*, u64>{buffer.get(), span->offset};
 }
 
-std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerStitch(VAddr address, u64 size) {
+namespace {
+/// BB_STITCH_CACHE=1 (off by default, for A/B): a stitched range read again with the same bytes
+/// (hashed on the CPU at every binding) and no GPU write noted over it since its copy is served
+/// from a VRAM copy of its own instead of being copied again. A copy is made only for a range
+/// seen twice in a row with the same bytes (a range the CPU rewrites every frame never gets one),
+/// is never written again (a change retires it: no hazard with draws still reading it), and goes
+/// after 5 s unused. Not over data only the GPU has (in a mirror, or GPU-modified pages: those
+/// may be trapped for reads and the copy back is pending): stitched as before.
+bool StitchCacheOn() {
+    static const bool on = bb_env_on("BB_STITCH_CACHE");
+    return on;
+}
+u64 StitchCacheLimit() {
+    // BB_STITCH_CACHE_MB (256): the most VRAM its copies take; past it ranges stitch as before.
+    static const u64 limit = [] {
+        const char* env = bb_env("BB_STITCH_CACHE_MB");
+        return u64(env && *env ? std::strtoull(env, nullptr, 10) : 256) << 20;
+    }();
+    return limit;
+}
+/// BB_STITCH_STATS=1: top ranges every 10 s; =2: their bytes hashed too without the cache (shows
+/// whether the content changed between reads).
+int StitchStatsLevel() {
+    static const int level = [] {
+        const char* env = bb_env("BB_STITCH_STATS");
+        return env && *env ? std::atoi(env) : 0;
+    }();
+    return level;
+}
+struct StitchEntry {
+    std::unique_ptr<Buffer> copy; ///< the range's own VRAM copy, or none yet
+    u64 hash = 0;                 ///< its bytes when copied
+    u64 copy_tick = 0;            ///< the tick its copy was recorded in
+    u64 seen_hash = 0, seen_gpu_tick = 0; ///< at the previous stitch: stable twice -> a copy
+    bool seen = false;
+    u32 last_second = 0;
+};
+struct StitchTop {
+    u64 count = 0, bytes = 0, changed = 0, hashed = 0, gpu_data = 0, hits = 0;
+    u32 pieces = 0;
+    std::array<std::pair<VAddr, u64>, 4> bases{}; ///< guest address and import (chunk phys) per piece
+    u64 last_hash = 0;
+    bool has_hash = false;
+};
+struct StitchState {
+    std::mutex mutex;
+    std::map<std::pair<VAddr, u64>, StitchEntry> cache;
+    std::vector<std::pair<std::unique_ptr<Buffer>, u64>> retired; ///< freed once the GPU is past
+    u64 cache_bytes = 0;
+    u32 swept_second = 0;
+    // Per 10 s.
+    u64 hits = 0, hit_bytes = 0, made = 0, made_bytes = 0, dropped = 0, full = 0;
+    std::map<std::tuple<VAddr, u64, bool>, StitchTop> top;
+};
+StitchState& Stitch() {
+    static auto* state = new StitchState; // never destroyed: its buffers outlive static teardown
+    return *state;
+}
+} // namespace
+
+std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerStitch(VAddr address, u64 size,
+                                                                      bool for_image) {
     // Not served by the arena: its VRAM copy of these bytes went stale where the GPU had written
     // them in place since (skinned vertices across two imports: exploding vertices, 2026-10-23).
     // Also without lazy memory: heap growth imports pieces of its own (Windows laptop, Hunter's
@@ -911,6 +974,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerStitch(VAddr addr
         u64 offset, size;
     };
     boost::container::small_vector<Piece, 4> pieces;
+    std::array<std::pair<VAddr, u64>, 4> bases{};
     for (VAddr at = address; at < address + size;) {
         const auto span = BbLayer::GpuMemory::Get().ResolvePrefix(at, address + size - at);
         if (!span || span->size == 0 || pieces.size() == pieces.capacity()) {
@@ -922,32 +986,239 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerStitch(VAddr addr
             buffer = std::make_unique<Buffer>(instance, chunk->size, chunk->memory,
                                               fmt::format("bbport guest memory {:#x}", chunk->phys));
         }
+        bases[pieces.size()] = {at, chunk->phys};
         pieces.push_back({buffer.get(), span->offset, span->size});
         at += span->size;
     }
-    const auto offset = stream_buffer.Reserve(size, instance.StorageMinAlignment());
-    if (!offset) {
-        return std::nullopt;
+    const auto copy_pieces = [&](const Buffer* to_buffer, u64 to) {
+        for (const auto& piece : pieces) {
+            const vk::BufferCopy copy{piece.offset, to, piece.size};
+            runtime.CopyBuffer(piece.buffer, to_buffer, {&copy, 1});
+            to += piece.size;
+        }
+    };
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    const bool cache_on = StitchCacheOn();
+    const int stats = StitchStatsLevel();
+    // The bytes as the CPU sees them now (all pieces are mapped: they resolved), unless data only
+    // the GPU has is there (its pages may be read-trapped; the stitch copies after the copy back).
+    bool hashed = false;
+    u64 hash = 0;
+    bool gpu_data = false;
+    if (cache_on || stats >= 2) {
+        gpu_data = gpu_modified_ranges.Intersects(address, size) ||
+                   IsRegionGpuModified(address, size);
+        if (!gpu_data) {
+            hash = XXH3_64bits(reinterpret_cast<const void*>(address), size);
+            hashed = true;
+        }
     }
-    u64 to = *offset;
-    for (const auto& piece : pieces) {
-        const vk::BufferCopy copy{piece.offset, to, piece.size};
-        runtime.CopyBuffer(piece.buffer, &stream_buffer, {&copy, 1});
-        to += piece.size;
+    std::optional<std::pair<const Buffer*, u64>> result;
+    bool hit = false;
+    if (cache_on && hashed) {
+        auto& st = Stitch();
+        std::scoped_lock lk{st.mutex};
+        // GPU writes over the range (bindings, commands, the copy shader) by the tick they were
+        // recorded in: one at or after the copy's tick may come after it in the stream.
+        const u64 gpu_tick = NewestGpuWrite(address, size);
+        auto& entry = st.cache[{address, size}];
+        entry.last_second = now;
+        if (entry.copy && entry.hash == hash && gpu_tick < entry.copy_tick) {
+            ++st.hits;
+            st.hit_bytes += size;
+            hit = true;
+            result = std::pair<const Buffer*, u64>{entry.copy.get(), 0};
+        } else {
+            if (entry.copy) {
+                // Changed: the copy goes (once the GPU is past the draws reading it), never
+                // written again.
+                st.cache_bytes -= entry.copy->SizeBytes();
+                st.retired.emplace_back(std::move(entry.copy), scheduler.CurrentTick());
+                ++st.dropped;
+            }
+            // The same bytes as at the previous stitch, no GPU write since, and the newest one
+            // done on the GPU (else the hash, taken now, may not show it yet).
+            const bool stable = entry.seen && entry.seen_hash == hash &&
+                                entry.seen_gpu_tick == gpu_tick &&
+                                (gpu_tick == 0 || scheduler.GetWorkSemaphore()->IsFree(gpu_tick));
+            entry.seen = true;
+            entry.seen_hash = hash;
+            entry.seen_gpu_tick = gpu_tick;
+            if (stable && st.cache_bytes + size > StitchCacheLimit()) {
+                ++st.full;
+            } else if (stable) {
+                auto copy = std::make_unique<Buffer>(
+                    instance, address, size, MemoryType::DeviceLocal,
+                    fmt::format("bbport stitch copy {:#x}+{:#x}", address, size));
+                if (copy->Valid()) {
+                    copy_pieces(copy.get(), 0);
+                    entry.copy = std::move(copy);
+                    entry.hash = hash;
+                    entry.copy_tick = scheduler.CurrentTick();
+                    st.cache_bytes += size;
+                    ++st.made;
+                    st.made_bytes += size;
+                    result = std::pair<const Buffer*, u64>{entry.copy.get(), 0};
+                }
+            }
+        }
+    }
+    if (!result) {
+        const auto offset = stream_buffer.Reserve(size, instance.StorageMinAlignment());
+        if (!offset) {
+            return std::nullopt;
+        }
+        copy_pieces(&stream_buffer, *offset);
+        result = std::pair<const Buffer*, u64>{&stream_buffer, *offset};
     }
     NoteBlocksBound(address >> block_shift, ((address + size - 1) >> block_shift) + 1);
+    if (stats >= 1) {
+        auto& st = Stitch();
+        std::scoped_lock lk{st.mutex};
+        auto& top = st.top[{address, size, for_image}];
+        ++top.count;
+        top.bytes += size;
+        top.pieces = std::max<u32>(top.pieces, u32(pieces.size()));
+        top.bases = bases;
+        top.gpu_data += gpu_data ? 1 : 0;
+        top.hits += hit ? 1 : 0;
+        if (hashed) {
+            top.changed += top.has_hash && top.last_hash != hash ? 1 : 0;
+            ++top.hashed;
+            top.last_hash = hash;
+            top.has_hash = true;
+        }
+    }
+    // Stitched: the reads copied by the GPU (served from a stitch cache copy: not counted here).
     static std::atomic<u64> stitched{0}, bytes{0};
     static std::atomic<u32> printed_second{0};
-    stitched.fetch_add(1, std::memory_order_relaxed);
-    bytes.fetch_add(size, std::memory_order_relaxed);
-    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (!hit) {
+        stitched.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(size, std::memory_order_relaxed);
+    }
     if (now - printed_second.load(std::memory_order_relaxed) >= 10) {
         printed_second.store(now, std::memory_order_relaxed);
         std::printf("Layer memory (10 s): %llu reads across imports stitched by GPU copies, %llu MiB\n",
                     (unsigned long long)stitched.exchange(0),
                     (unsigned long long)(bytes.exchange(0) >> 20));
+        LayerStitchReport(now);
     }
-    return std::pair<const Buffer*, u64>{&stream_buffer, *offset};
+    return result;
+}
+
+void BufferCache::LayerStitchReport(u32 now) {
+    (void)now;
+    auto& st = Stitch();
+    std::scoped_lock lk{st.mutex};
+    if (StitchCacheOn()) {
+        std::printf("Layer memory (10 s): stitch cache %llu hits %llu MiB not copied, %llu copies "
+                    "made %llu MiB, %llu dropped (changed), %llu over BB_STITCH_CACHE_MB; %zu ranges, "
+                    "%llu MiB held\n",
+                    (unsigned long long)st.hits, (unsigned long long)(st.hit_bytes >> 20),
+                    (unsigned long long)st.made, (unsigned long long)(st.made_bytes >> 20),
+                    (unsigned long long)st.dropped, (unsigned long long)st.full, st.cache.size(),
+                    (unsigned long long)(st.cache_bytes >> 20));
+        st.hits = st.hit_bytes = st.made = st.made_bytes = st.dropped = st.full = 0;
+    }
+    if (StitchStatsLevel() < 1 || st.top.empty()) {
+        st.top.clear();
+        return;
+    }
+    // BB_STITCH_TOP=N (8): ranges shown.
+    static const size_t top_n = [] {
+        const char* env = bb_env("BB_STITCH_TOP");
+        return env && *env ? size_t(std::strtoull(env, nullptr, 10)) : size_t{8};
+    }();
+    std::vector<std::pair<u64, std::tuple<VAddr, u64, bool>>> sorted;
+    for (const auto& [key, top] : st.top) {
+        sorted.emplace_back(top.bytes, key);
+    }
+    std::ranges::sort(sorted, std::greater{});
+    auto& layer = BbLayer::GpuMemory::Get();
+    const bool paused = VramPromotionsPaused();
+    const bool garlic = GarlicInVramForLayer();
+    for (size_t i = 0; i < std::min(sorted.size(), top_n); ++i) {
+        const auto& [address, size, for_image] = sorted[i].second;
+        const StitchTop& top = st.top[sorted[i].second];
+        const u64 first = address >> block_shift, end = ((address + size - 1) >> block_shift) + 1;
+        // Its blocks as LayerBind's promotion sees them (the first that applies).
+        u32 vram = 0, dynamic = 0, eligible = 0, watchable = 0, unknown = 0, failed = 0, hot = 0,
+            vol = 0;
+        for (u64 b = first; b < end; ++b) {
+            if (layer.AnyValid(b, b + 1)) {
+                ++vram;
+                continue;
+            }
+            hot += layer_cpu_hot.Contains(b, b + 1);
+            failed += layer_watch_failed.Contains(b, b + 1);
+            vol += layer_volatile.Contains(b, b + 1);
+            if (dynamic_blocks.Contains(b)) {
+                ++dynamic;
+            } else if (LayerEligible(b)) {
+                ++eligible;
+            } else if (LayerWatchable(b)) {
+                ++watchable;
+            } else {
+                ++unknown;
+            }
+        }
+        const auto resolution = layer.Resolve(address, size);
+        constexpr std::array<const char*, 4> kinds = {"none", "in place", "mirror", "mixed"};
+        // Why no mirror holds it whole (LayerBind's promotion conditions, the first that fails).
+        const char* why = for_image                        ? "image upload (never promoted)"
+                          : !garlic                        ? "VRAM copies off"
+                          : paused                         ? "promotions paused (VRAM full)"
+                          : LayerRecentlyDemoted(first, end) ? "recently demoted"
+                          : dynamic != 0                   ? "dynamic blocks (written in place)"
+                          : unknown > 2 || (unknown != 0 && end - first < 4)
+                              ? "unannounced CPU-written blocks, not watchable"
+                          : vram == end - first            ? "all in VRAM but not one mirror"
+                                                           : "promotable (deferred or no room?)";
+        std::string bases_text;
+        for (u32 p = 0; p < top.pieces && p < top.bases.size(); ++p) {
+            bases_text += fmt::format(" {:#x}@{:#x}", top.bases[p].first, top.bases[p].second);
+        }
+        std::printf("Layer stitch top: %#llx+%#llx %s x%llu %llu MiB/10 s, %u imports (va@phys:%s); "
+                    "changed %llu of %llu hashed, GPU data %llu, cache hits %llu; now %s; blocks: "
+                    "VRAM %u, eligible %u, watchable %u, dynamic %u, unannounced %u (CPU-hot %u, "
+                    "watch failed %u, volatile %u); why no mirror: %s\n",
+                    (unsigned long long)address, (unsigned long long)size,
+                    for_image ? "image" : "buffer", (unsigned long long)top.count,
+                    (unsigned long long)(top.bytes >> 20), top.pieces, bases_text.c_str(),
+                    (unsigned long long)top.changed, (unsigned long long)top.hashed,
+                    (unsigned long long)top.gpu_data, (unsigned long long)top.hits,
+                    kinds[size_t(resolution.kind) & 3], vram, eligible, watchable, dynamic,
+                    unknown, hot, failed, vol, why);
+    }
+    st.top.clear();
+}
+
+void BufferCache::LayerStitchMaintain() {
+    if (!StitchCacheOn()) {
+        return;
+    }
+    auto& st = Stitch();
+    std::scoped_lock lk{st.mutex};
+    std::erase_if(st.retired, [&](auto& retired) {
+        return scheduler.GetWorkSemaphore()->IsFree(retired.second);
+    });
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (now == st.swept_second) {
+        return;
+    }
+    st.swept_second = now;
+    // Ranges not stitched for 5 s: their copies go (an area left behind).
+    std::erase_if(st.cache, [&](auto& item) {
+        StitchEntry& entry = item.second;
+        if (now - entry.last_second < 5) {
+            return false;
+        }
+        if (entry.copy) {
+            st.cache_bytes -= entry.copy->SizeBytes();
+            st.retired.emplace_back(std::move(entry.copy), scheduler.CurrentTick());
+        }
+        return true;
+    });
 }
 
 void BufferCache::NoteLayerMiss(VAddr address, u64 size, bool is_written) {

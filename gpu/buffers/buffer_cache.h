@@ -152,6 +152,9 @@ public:
     }
     /// bbport: GPU writes of the bindings resolved now stay in the game's memory (no VRAM copy).
     bool force_writes_in_place = false;
+    /// bbport (BB_LAYER_WRITE_LOG): the shader whose bindings are resolved now (compute, or the
+    /// vertex shader of a draw), to count the GPU writes kept in place by shader.
+    u64 bind_shader = 0;
     /// bbport: with force_writes_in_place, the bytes the bindings now resolved really write (the copy
     /// shader's control list, CopyShaderDestinations: address, size); null: all of each binding.
     const std::vector<std::pair<unsigned long long, unsigned long long>>* precise_writes = nullptr;
@@ -658,8 +661,16 @@ private:
     void LayerVerifyPaged(VAddr address, u64 size, bool is_written);
     /// A read binding not whole in one import of lazy guest memory: its pieces copied by the GPU,
     /// in stream order, into the stream buffer (fresh at every binding); empty when a piece is in
-    /// no import or it is too large.
-    std::optional<std::pair<const Buffer*, u64>> LayerStitch(VAddr address, u64 size);
+    /// no import or it is too large. for_image: the source of an image upload (never promoted).
+    /// BB_STITCH_CACHE=1: a range read again with the same content and no GPU write since is
+    /// served from a VRAM copy of its own (StitchCache), not copied again.
+    std::optional<std::pair<const Buffer*, u64>> LayerStitch(VAddr address, u64 size,
+                                                             bool for_image = false);
+    /// BB_STITCH_STATS=1: the stitched ranges with the most bytes, every 10 s, and why no mirror
+    /// holds them whole.
+    void LayerStitchReport(u32 now);
+    /// Stitch cache copies unused for a while go; retired ones are freed once the GPU is past them.
+    void LayerStitchMaintain();
     std::mutex layer_uploads_mutex;
     std::vector<std::pair<VAddr, u64>> layer_pending_uploads;
     /// CPU writes the GPU side heard of: their bytes lose their GPU-modified marks (LayerForgetGpuData).
@@ -699,6 +710,8 @@ private:
     IntervalList<> layer_edge_blocks;
     /// Watched blocks that went back in place for writes (LayerDemote): not watched again.
     IntervalList<> layer_watch_failed;
+    /// When each block's watch failed (BB_LAYER_DYNAMIC_EXPIRE: it may be watched again later).
+    std::unordered_map<u64, u32> layer_watch_failed_second;
     std::unordered_map<u64, u8> layer_watch_strikes; ///< watched blocks sent back for requests
     /// Ranges a GPU-writing binding sent back in place once (LayerBind): the second time they
     /// stay there (dynamic_blocks).

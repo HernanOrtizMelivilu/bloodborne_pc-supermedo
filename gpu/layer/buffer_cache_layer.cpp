@@ -519,6 +519,8 @@ void BufferCache::LayerDemote(u64 first, u64 end, bool copy_back, int reason) {
                 for (u64 block = std::max(a, iv.start); block < std::min(b, iv.end); ++block) {
                     if (reason <= 2 || ++layer_watch_strikes[block] >= 3) {
                         layer_watch_failed.Add({block, block + 1});
+                        layer_watch_failed_second[block] =
+                            BbStats::coarse_second.load(std::memory_order_relaxed);
                     }
                 }
             });

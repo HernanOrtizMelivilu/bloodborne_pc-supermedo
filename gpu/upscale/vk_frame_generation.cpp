@@ -99,14 +99,16 @@ const char* ProviderName(int provider) {
                                                     : "none";
 }
 
-std::atomic<u64> stat_captured{0}, stat_interpolated{0}, stat_ready{0}, stat_taken{0}, stat_missed{0};
+std::atomic<u64> stat_captured{0}, stat_interpolated{0}, stat_ready{0}, stat_taken{0}, stat_missed{0},
+    stat_skipped{0};
 void Stats() {
     static std::atomic<u64> calls{0};
     if (++calls % 2000 == 0) {
         std::printf("Frame generation stats: captured %llu interpolated %llu ready %llu taken %llu "
-                    "missed %llu\n", (unsigned long long)stat_captured.load(),
+                    "missed %llu skipped %llu\n", (unsigned long long)stat_captured.load(),
                     (unsigned long long)stat_interpolated.load(), (unsigned long long)stat_ready.load(),
-                    (unsigned long long)stat_taken.load(), (unsigned long long)stat_missed.load());
+                    (unsigned long long)stat_taken.load(), (unsigned long long)stat_missed.load(),
+                    (unsigned long long)stat_skipped.load());
     }
 }
 } // namespace
@@ -663,9 +665,14 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     if (count == 0) {
         return; // switched off between the capture and the display pass
     }
+    if (SkipGeneration(count)) {
+        ++stat_skipped;
+        return; // nothing ready: the presenter shows the real frame only
+    }
     ++stat_interpolated;
     const u64 id = scene_id;
-    const bool reset = scene_reset;
+    // After a pause the provider's last frame is an old one: nothing from between them.
+    const bool reset = scene_reset || std::exchange(resume_reset, false);
     if (async && provider == BbSettings::FrameGenFsr3) {
         if (!reset) ++stat_ready;
         InterpolateAsync(color, id, reset);
@@ -698,6 +705,56 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     } else {
         RecordFsr(color, id, reset, targets[0]);
     }
+}
+
+bool FrameGeneration::SkipGeneration(u32 count) {
+    // BB_FRAME_GEN_SKIP=1 (off by default, for A/B). A monitor of R Hz shows at most R frames a
+    // second: with `count` generated per real one, generation adds frames only while the game
+    // makes fewer than R / (count + 1). Above that the generated frames are dropped (Mailbox) or
+    // delay the real ones, and their GPU time pushes the real frame past a vblank: at 90 Hz with
+    // DLSS 2x the Gascoigne fight fell from 11.1 to 22.2 ms frames (86-90 FPS there without
+    // generation, 2026-12-03). Paused above 1.15x that rate for 30 frames in a row, generating
+    // again below 1.05x for 15. BB_FRAME_GEN_SKIP_HZ=N: the monitor's rate instead of the
+    // desktop mode's.
+    static const bool on = bb_env_on("BB_FRAME_GEN_SKIP");
+    if (!on) {
+        return false;
+    }
+    static const float forced_hz = [] {
+        const char* env = bb_env("BB_FRAME_GEN_SKIP_HZ");
+        return env && *env ? float(std::atof(env)) : 0.0f;
+    }();
+    // The game's own rate: one call per real frame (the display pass).
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = skip_last.time_since_epoch().count() != 0
+                          ? std::chrono::duration<double, std::milli>(now - skip_last).count()
+                          : 0.0;
+    skip_last = now;
+    if (ms > 1.0 && ms < 100.0) { // not across loads and pauses
+        skip_interval_ms = skip_interval_ms == 0.0 ? ms : skip_interval_ms * 0.9 + ms * 0.1;
+    }
+    const float hz = forced_hz > 0.0f ? forced_hz : BbSettings::MonitorHz();
+    if (hz <= 0.0f || skip_interval_ms == 0.0) {
+        return false; // refresh or frame rate not known yet: as before
+    }
+    const double fps = 1000.0 / skip_interval_ms;
+    const double full = double(hz) / double(count + 1); // the most real frames that gain from it
+    const bool switch_now = skip_active ? fps < full * 1.05 : fps > full * 1.15;
+    skip_streak = switch_now ? skip_streak + 1 : 0;
+    if (skip_streak >= (skip_active ? 15u : 30u)) {
+        skip_active = !skip_active;
+        skip_streak = 0;
+        if (!skip_active) {
+            resume_reset = true;
+        }
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 64) {
+            std::printf("Frame generation: %s (the game at %.1f FPS, %u generated a frame, monitor "
+                        "%.0f Hz: it adds frames below %.1f FPS; BB_FRAME_GEN_SKIP)\n",
+                        skip_active ? "paused" : "generating again", fps, count, double(hz), full);
+        }
+    }
+    return skip_active;
 }
 
 FrameGeneration::Job FrameGeneration::BuildFsr(vk::Image color, vk::Image motion, u64 id,

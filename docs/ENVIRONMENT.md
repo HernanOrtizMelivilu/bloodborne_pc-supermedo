@@ -99,7 +99,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (230)
+## Tuning (238)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -154,6 +154,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FLIP_AHEAD` | =N (default 1, 0 off): the buffer shown before a flip goes back to the game that many flips early |
 | `BB_FLIP_RATE` | =N: the flip rate the game asks for replaced (0: every vblank; games without frame rate hooks) |
 | `BB_FRAMES_AHEAD` | =N (default 1): guest frames the command processor may run ahead of the GPU |
+| `BB_FRAME_GEN_SKIP` | =1: no frames generated while the game runs above what the monitor can show with them (refresh / frames per real one) |
+| `BB_FRAME_GEN_SKIP_HZ` | =N: the monitor refresh BB_FRAME_GEN_SKIP uses instead of the desktop mode's |
 | `BB_FRAME_HOOKS` | =0: the community's frame rate patches instead of the port's hooks |
 | `BB_FSR3_FP32` | =1: FSR 3.1 without its FP16 shader variants (#85) |
 | `BB_FSR3_WAVE32` | =1: FSR 3.1 without its wave64 shader variants (#85) |
@@ -220,7 +222,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_KIT_RESTORE` | =0: the online kit's code changes are not restored |
 | `BB_LAYER_CPU_MARK_SECONDS` | =N (default 5, 0: until handed out): CPU marks of layer blocks expire after N seconds |
 | `BB_LAYER_DOMAINS` | =0: mirrors not per game allocation |
+| `BB_LAYER_DYNAMIC_EXPIRE` | =0: no second chance (default on): blocks made dynamic by GPU writes, and the edge blocks of written ranges whose watch failed, get another chance after 10 s unless the CPU uses them (they stayed in place for good) |
+| `BB_LAYER_EXPIRE_EDGES` | =0: whole blocks only (default on: CPU marks expire on the blocks at a GPU write's edges too; a binding starting inside a block kept it in place for good) |
 | `BB_LAYER_GPU_WRITES` | =0 / 1 / 2: where GPU writes may land in VRAM copies (0 nowhere, 1 default) |
+| `BB_LAYER_MERGE_WRITTEN` | =0: not merged (default on): a written range over several VRAM copies merges them into one, as reads do (it went in place and stayed there) |
 | `BB_LAYER_MIRROR_FLOOR_PERCENT` | =N (max 90): VRAM budget share kept for mirrors |
 | `BB_LAYER_MIRROR_GROWTH_MB` | =N (default 64, 0 none): room a growing mirror gets |
 | `BB_LAYER_MIRROR_HEADROOM_MB` | =N (0: the whole floor): mirror headroom |
@@ -259,7 +264,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_OCCLUSION_LABEL_ORDER` | =0: occlusion labels may go ahead |
 | `BB_OCCLUSION_QUERIES` | =0: a fixed occlusion result sequence instead of real queries |
 | `BB_OF_FAST` | =1: optical flow without a search on the finest level |
-| `BB_PACE_CATCHUP` | =1: frame pacing catches up after a late frame |
+| `BB_PACE_CATCHUP` | =1 / 0: frame pacing catches up after a late frame (default: on above 60 FPS) |
 | `BB_PAD_CENTER` | =lx,ly,rx,ry: the sticks' neutral position |
 | `BB_PAD_CENTER_CAL` | =0: no measurement of the sticks' neutral position |
 | `BB_PAD_WORLD_DRAWS` | =N (default 150): a frame with this many draws counts as the world for pad timing |
@@ -292,6 +297,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
+| `BB_SHADER_CONTRACT` | =1: compute shaders' float adds and multiplies may fuse into FMAs (GCN rounds them apart; graphics stages keep that); the shader cache is translated again when it changes |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
 | `BB_SKIP_EMPTY_DRAWS` | =1 (experiment): draws that write nothing are left out |
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |
@@ -300,6 +306,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_STAGE_PRIORITY` | =0 (default) / 1 / 2: draw stage thread priority off / above normal / highest |
 | `BB_STAGING_KEEP_MB` | =N (default 512): upload staging kept when idle |
 | `BB_STAGING_VRAM_IDLE_MS` | =N (default 3000): VRAM staging given back after this long unused |
+| `BB_STITCH_CACHE` | =1: reads across imports with unchanged bytes served from a VRAM copy of their own instead of stitched again |
+| `BB_STITCH_CACHE_MB` | =N (default 256): the most VRAM BB_STITCH_CACHE copies take |
 | `BB_STREAM_BUFFER_MB` | =N: stream buffer size |
 | `BB_SUBMIT_AHEAD` | =N (default 2): a frame's first submissions go straight to the GPU |
 | `BB_SUBMIT_LOCK` | =frame: a frame's last submission decoded under the lock |
@@ -336,7 +344,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (274)
+## Diagnostics (276)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -478,7 +486,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_LAYER_PROBE` | =1: GPU writes kept in place because the CPU once wrote the block |
 | `BB_LAYER_VERIFY` | =1 / 2: verify the layer's mirrors (2: also those a paged binding reads) |
 | `BB_LAYER_WATCH_HOT` | =1 (experiment): often written blocks watched and uploaded after every write |
-| `BB_LAYER_WRITE_LOG` | set: large GPU writes kept in place, and the images near them |
+| `BB_LAYER_WRITE_LOG` | set: large GPU writes kept in place, and the images near them; every 10 s the shaders whose GPU writes stay in place |
 | `BB_LIST_UNRESOLVED` | =1 (porting another game): every unresolved import, once |
 | `BB_LOW_INFO_TEST` | set: test of the memory queries for the game's statics (#282) |
 | `BB_MEMORY_LOCK_REPORT_MS` | =N (default 20, 0 off): memory map lock holds longer than this, with the code |
@@ -530,7 +538,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_READ_SAMPLE` | =spec: sampling of which guest memory the CPU reads |
 | `BB_RECORDER_TRACE` | =1: most frequent command buffer callers every 2000 calls |
 | `BB_REGS_CHECK` | set: registers compared with the defaults after a reset |
-| `BB_RESIDENCY_MIX` | =1 / 2: bindings per kind every 2 s |
+| `BB_RESIDENCY_MIX` | =1 / 2: bindings per kind every 2 s (2: also the largest in place or mixed, with the shader binding them) |
 | `BB_RESIDENCY_REPORT` | =file: when it appears, blocks bound in place and why they have no VRAM copy |
 | `BB_RESIDENCY_VRAM_LIMIT_MB` | =N (tests): pretend VRAM ends at N MiB |
 | `BB_RES_STATS` | =1: where bound shaders read their resource descriptors from |
@@ -574,6 +582,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SPEC_MATCH_CHECK` | set: the built specialization must find the same one |
 | `BB_STALL_REPORT` | =0: no report when the queues stop making progress |
 | `BB_STALL_THREADS` | =0: a stall report covers the command thread only |
+| `BB_STITCH_STATS` | =1 / 2: reads across imports stitched, by range every 10 s, and why no mirror holds them (2: bytes hashed for changes) |
+| `BB_STITCH_TOP` | =N (default 8): ranges BB_STITCH_STATS shows |
 | `BB_STREAM_STATS` | =1: what a frame streams |
 | `BB_TAA_DIAGNOSTICS` | set: TAA diagnostic image dumps |
 | `BB_TEST_VPAD` | =1 (tests): a virtual Xbox-like gamepad |

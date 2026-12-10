@@ -659,7 +659,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             TraceBinding(device_addr, size, false, 6);
             return *source;
         }
-        if (const auto stitched = LayerStitch(device_addr, size)) {
+        if (const auto stitched = LayerStitch(device_addr, size, true)) {
             return *stitched;
         }
         NoteLayerMiss(device_addr, size, false);

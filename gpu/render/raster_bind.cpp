@@ -283,6 +283,9 @@ void NoteResStats(const Pipeline* pipeline) {
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     BB_SECTION(BindResources);
     NoteResStats(pipeline);
+    buffer_cache.bind_shader =
+        pipeline->GetStage(pipeline->IsCompute() ? Shader::SwStage::Compute
+                                                 : Shader::SwStage::Vertex).pgm_hash;
     // BB_EXP_BARRIER_ALL=1 (experiment): a full memory barrier before every draw and dispatch.
     static const bool barrier_all = bb_env("BB_EXP_BARRIER_ALL") != nullptr;
     if (barrier_all) {

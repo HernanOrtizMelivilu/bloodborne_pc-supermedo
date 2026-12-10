@@ -249,6 +249,20 @@ std::string SizeText(OutputSize size) {
     return std::to_string(size.width) + "x" + std::to_string(size.height);
 }
 
+namespace {
+std::atomic<float> monitor_hz{0.0f};
+} // namespace
+
+void SetMonitorHz(float hz) {
+    if (hz > 0.0f) {
+        monitor_hz.store(hz, std::memory_order_relaxed);
+    }
+}
+
+float MonitorHz() {
+    return monitor_hz.load(std::memory_order_relaxed);
+}
+
 void SetMonitor(int width, int height) {
     const OutputSize m{width, height};
     if (width <= 0 || height <= 0 || m == Monitor()) return;

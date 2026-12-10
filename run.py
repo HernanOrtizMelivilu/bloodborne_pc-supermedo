@@ -72,6 +72,71 @@ def setdefault(env, name, value):
         env[name] = value
 
 
+# SuperMedo Server, the online play of Supermedo's fork (github.com/Supermedo/bloodborne_pc,
+# launcher/bbport_launcher_win.py of 1.9.9): the same shadNet protocol as this port's online module.
+SUPERMEDO_POOLS = {
+    # pool: (shadNet server, WebAPI, game server: messages, bloodstains, ghosts and summons)
+    'supermedo': ('np.supermedo.com:31313', 'http://np.supermedo.com:31315',
+                  'https://game.supermedo.com'),
+    'seamless': ('seamless.supermedo.com:31313', 'http://seamless.supermedo.com:31315',
+                 'http://seamless.supermedo.com:20443'),
+}
+
+
+def supermedo(env):
+    """supermedo.ini beside run.py (this installation only; the launcher's settings are shared by
+    every installation): [online] enabled = 1, pool = supermedo (online play) or seamless
+    (seamless co-op, BBSC: its patches from Supermedo's fork are in the online module),
+    online_id and password of a SuperMedo account. It overrides the launcher's Online page; the
+    rest (online/bbnet20.dll, the host overrides) is as for any shadNet server (online())."""
+    # Read by hand: bbport-run.exe bundles only the modules its own code imports (no configparser).
+    path = PACKAGE_DIR / 'supermedo.ini'
+    if not path.is_file():
+        return
+    values, section = {}, ''
+    try:
+        for raw in path.read_text(encoding='utf-8-sig').splitlines():
+            line = raw.strip()
+            if not line or line[0] in '#;':
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                section = line[1:-1].strip().lower()
+            elif section == 'online' and '=' in line:
+                key, value = line.split('=', 1)
+                values[key.strip().lower()] = value.strip()
+    except (OSError, UnicodeError) as error:
+        log(f'SuperMedo: {path.name} unreadable ({error}): the launcher\'s online settings')
+        return
+    if values.get('enabled', '').lower() not in ('1', 'true', 'yes', 'on'):
+        return
+    pool = (values.get('pool') or 'supermedo').lower()
+    npid = values.get('online_id', '')
+    password = values.get('password', '')
+    if pool not in SUPERMEDO_POOLS:
+        log(f'SuperMedo: unknown pool "{pool}" in {path.name} (supermedo or seamless): offline play')
+        env.pop('BB_ONLINE', None)
+        return
+    if not npid or not password:
+        log(f'SuperMedo: online_id and password are empty in {path.name}: offline play')
+        env.pop('BB_ONLINE', None)
+        return
+    server, webapi, game = SUPERMEDO_POOLS[pool]
+    env['BB_ONLINE'] = '1'
+    env.pop('BB_NET_BACKEND', None)  # not The Hunter's Dream
+    env['BB_SHADNET_SERVER'] = server
+    env['BB_SHADNET_WEBAPI'] = webapi
+    env['BB_SHADNET_NPID'] = npid
+    env['BB_SHADNET_PASSWORD'] = password
+    env.pop('BB_SHADNET_TOKEN', None)
+    env['BB_COMMUNITY_SERVER'] = game
+    if pool == 'seamless':
+        env['BB_BBSC'] = '1'
+    else:
+        env.pop('BB_BBSC', None)
+    setdefault(env, 'BB_UPNP', '1')
+    log(f'SuperMedo: {pool} pool ({server}) as {npid}, from {path.name}')
+
+
 def online(env, user, bindir):
     """Online play (BB_ONLINE=1, the launcher's Online section), as run.sh sets it up: the online
     module online/bbnet20.dll (BB_NET_MODULE overrides it) and the addresses of the pool: Seamless
@@ -344,6 +409,7 @@ def run(extra_args=(), env=None, on_line=None):
         if 'BB_IMAGE_SHAPES' not in env and (PACKAGE_DIR / 'image_shapes.txt').is_file():
             env['BB_IMAGE_SHAPES'] = str(PACKAGE_DIR / 'image_shapes.txt')
         setdefault(env, 'BB_SHADER_GAME_DIR', str(original_game))
+        supermedo(env)  # supermedo.ini: SuperMedo Server instead of the launcher's choice
         online(env, user, bindir)
         probe = Path(env.get('BB_PROBE') or bindir / 'bb-probe.exe')
         args = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),

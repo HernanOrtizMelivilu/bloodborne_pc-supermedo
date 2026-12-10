@@ -4,12 +4,22 @@
 // NoContraction: the host compiler must not fuse what GCN computed separately.
 #include "shader/backend/spirv/emit_spirv_instructions.h"
 #include "shader/backend/spirv/spirv_emit_context.h"
+#include "shim/bb_env.h"
 
 namespace Shader::Backend::SPIRV {
 
 namespace {
 
 Id Exact(EmitContext& ctx, Id op) {
+    // BB_SHADER_CONTRACT=1: compute shaders' adds and multiplies left free to fuse (FMA). GCN's
+    // v_mac/v_mad come here as a multiply and an add, each NoContraction: Bloodborne's particle
+    // update (cs 2da7fe60, ~1450 of each) took 0.9 ms of GPU a frame (2026-12-03). Graphics
+    // stages keep them: positions must come out the same in every pass that draws a mesh.
+    // (A cache version of its own: PipelineStore::ShaderBinaryVersion.)
+    static const bool contract = bb_env_on("BB_SHADER_CONTRACT");
+    if (contract && ctx.sw_stage == SwStage::Compute) {
+        return op;
+    }
     ctx.Decorate(op, spv::Decoration::NoContraction);
     return op;
 }

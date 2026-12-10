@@ -282,6 +282,9 @@ void BufferCache::QueuePromotions(u64 submitted) {
         });
         LayerDrainMirrorFrees();
     }
+    if (LayerMode()) {
+        LayerStitchMaintain(); // BB_STITCH_CACHE: copies unused for a while, retired ones
+    }
     ReportInPlaceBlocks();
     if (promote_candidates.Empty()) {
         BbStats::mirror_copies_waiting.store(false, std::memory_order_relaxed);

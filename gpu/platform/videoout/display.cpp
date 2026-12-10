@@ -399,7 +399,11 @@ void Display::VblankThread(std::stop_token stop) {
     // (BB_PACE_CATCHUP=1: they advance by one period and may lag one behind, so a late frame was
     // followed by an early one: 48 ms then 18 ms at 30 FPS, a saw in the frame time graph).
     const u32 frame_limit = EmulatorSettings.GetFrameLimit();
-    static const bool catch_up = bb_env_on("BB_PACE_CATCHUP");
+    // By default on above 60 FPS: at 180 (a 180 Hz monitor) a flip came ~0.2 ms late on average
+    // (the vblank thread's 1 ms ticks) and the slots drifted: 173 FPS, a repeated refresh ~7 times
+    // a second; caught up, 180.0 (2026-12-03). At 30 FPS a late frame made the saw above.
+    static const bool catch_up = bb_env("BB_PACE_CATCHUP") ? bb_env_on("BB_PACE_CATCHUP")
+                                                            : frame_limit > 60;
     const auto period_now = [&] {
         const int live = BbFrameRate::Limit();
         const u32 fps = live > 0 ? u32(std::clamp(live, 30, 480)) : frame_limit;

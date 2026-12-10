@@ -11,6 +11,7 @@
 
 #include "common/types.h"
 #include "render/pipeline.h"
+#include "shim/bb_env.h"
 
 namespace Shader {
 struct Info;
@@ -20,7 +21,11 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 24u; // paged records read once, a lookup per page (PagedDwords)
+constexpr u32 ShaderBinaryVersionBase = 24u; // paged records read once, a lookup per page (PagedDwords)
+/// Options that change the SPIR-V written (BB_SHADER_CONTRACT: emit_spirv_floating_point.cpp)
+/// give the cache another version, so switching one translates it again at start.
+inline const u32 ShaderBinaryVersion =
+    ShaderBinaryVersionBase | (bb_env_on("BB_SHADER_CONTRACT") ? 0x10000u : 0u);
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
 constexpr u32 PipelineKeyVersion = 5u;   // Info layout (ImageResource::needs_native)
 

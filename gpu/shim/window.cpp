@@ -152,6 +152,7 @@ void TellMonitor(SDL_Window* window) {
     if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window))) {
         const float density = mode->pixel_density > 0.0f ? mode->pixel_density : 1.0f;
         BbSettings::SetMonitor(int(mode->w * density + 0.5f), int(mode->h * density + 0.5f));
+        BbSettings::SetMonitorHz(mode->refresh_rate); // frame generation's pause (BB_FRAME_GEN_SKIP)
     }
 }
 

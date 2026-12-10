@@ -60,6 +60,66 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     LayerProcessTraps(); // blocks the CPU wrote go back in place before anything binds them
     const u64 first = address >> block_shift;
     const u64 end = ((address + size - 1) >> block_shift) + 1;
+    // BB_LAYER_DYNAMIC_EXPIRE (default on, =0 off): blocks made dynamic by the GPU's writes (a written range mixed or
+    // bounced twice, below) stop being dynamic after 10 s unless the CPU uses them (hot, marked):
+    // they kept that for good. Bloodborne's particle pool (0x10a3d30010 + 2816 KiB) bounced while
+    // a stale CPU mark refused it VRAM (BB_LAYER_EXPIRE_EDGES) and stayed in place after the mark
+    // went: read and written over the bus by cs 2da7fe60 every frame (2026-12-03). If the range
+    // bounces again it becomes dynamic again, as before.
+    static const bool dynamic_expire = !bb_env_off("BB_LAYER_DYNAMIC_EXPIRE");
+    if (dynamic_expire && dynamic_blocks.Overlaps(first, end)) {
+        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+        u64 expired = 0;
+        for (u64 block = first; block < end; ++block) {
+            const auto it = layer_dynamic_second.find(block);
+            if (it == layer_dynamic_second.end() || now - it->second < 10 ||
+                layer_cpu_hot.Contains(block, block + 1) ||
+                layer_cpu_blocks.Overlaps(block, block + 1)) {
+                continue; // the CPU's, recent, or not the GPU's doing
+            }
+            layer_dynamic_second.erase(it);
+            dynamic_blocks.Subtract(block, block + 1);
+            layer_write_bounces.Subtract(block, block + 1);
+            ++expired;
+        }
+        static const bool log = bb_env("BB_LAYER_WRITE_LOG") != nullptr;
+        static std::atomic<u32> told{0};
+        if (expired && log && told.fetch_add(1, std::memory_order_relaxed) < 64) {
+            std::printf("Layer dynamic: %llu blocks of %#llx+%#llx expired (GPU-made, 10 s)\n",
+                        (unsigned long long)expired, (unsigned long long)address,
+                        (unsigned long long)size);
+        }
+    }
+    // The same for a written range's edge blocks whose watch failed (LayerDemote: for good): a
+    // range starting or ending inside a block needs that block watched to be written in VRAM.
+    // The pool's two edge blocks failed in its first seconds (while a load's CPU mark held it in
+    // place) and kept it in place after (2026-12-03). Only the edges, only after 10 s, only
+    // blocks the CPU does not use; failing again starts the 10 s over.
+    if (dynamic_expire && is_written && layer_watch_failed.Overlaps(first, end)) {
+        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+        for (const u64 block : {first, end - 1}) {
+            const bool partial = (block << block_shift) < address ||
+                                 ((block + 1) << block_shift) > address + size;
+            const auto it = layer_watch_failed_second.find(block);
+            if (!partial || !layer_watch_failed.Contains(block, block + 1) ||
+                it == layer_watch_failed_second.end() || now - it->second < 10 ||
+                layer_cpu_hot.Contains(block, block + 1) ||
+                layer_cpu_blocks.Overlaps(block, block + 1)) {
+                continue;
+            }
+            layer_watch_failed_second.erase(it);
+            layer_watch_failed.Subtract(block, block + 1);
+            layer_watch_strikes.erase(block);
+            static const bool log = bb_env("BB_LAYER_WRITE_LOG") != nullptr;
+            static std::atomic<u32> told{0};
+            if (log && told.fetch_add(1, std::memory_order_relaxed) < 64) {
+                std::printf("Layer watch: edge block %#llx of written %#llx+%#llx may be watched "
+                            "again (failed 10 s ago)\n",
+                            (unsigned long long)(block << block_shift),
+                            (unsigned long long)address, (unsigned long long)size);
+            }
+        }
+    }
     NoteUse(address, size); // idle VRAM blocks go back in place (LayerProcessIdle)
     using Kind = BbLayer::Resolution::Kind;
     // The module's answer for this range while nothing moved (layer_generation: promotions,
@@ -90,9 +150,24 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     // Domains (BB_LAYER_DOMAINS=1) keep VRAM copies per game allocation; a read over several of
     // them, all in VRAM, merges them into one (as mirrors were before domains) instead of reading
     // in place over the bus (84 FPS for 245 on the PC without this).
-    if (resolution.kind == Kind::Mixed && !is_written && LayerMergeAcross(first, end)) {
+    // BB_LAYER_MERGE_WRITTEN (default on, =0 off): a written range too. All its blocks are valid in VRAM (the merge
+    // copies them in stream order), so the GPU's writes land in one copy instead of the range
+    // going in place and dynamic: Bloodborne's particle pool (0x10a3d30010 + 2816 KiB) has its
+    // first block in another allocation's mirror, and cs 2da7fe60 read and wrote it over the bus
+    // every frame, 45 of 45 blocks in VRAM (2026-12-03).
+    static const bool merge_written = !bb_env_off("BB_LAYER_MERGE_WRITTEN");
+    if (resolution.kind == Kind::Mixed && (!is_written || merge_written) &&
+        LayerMergeAcross(first, end)) {
         resolution = Layer().Resolve(address, size);
         memo = {address, size, layer_generation + 1, is_written, resolution};
+        static const bool merge_log = bb_env("BB_LAYER_WRITE_LOG") != nullptr;
+        static std::atomic<u32> merges_told{0};
+        if (is_written && merge_log && merges_told.fetch_add(1, std::memory_order_relaxed) < 64) {
+            std::printf("Layer merge: written %#llx+%#llx by %016llx now %s\n",
+                        (unsigned long long)address, (unsigned long long)size,
+                        (unsigned long long)bind_shader,
+                        resolution.kind == Kind::Mirror ? "in one mirror" : "still mixed");
+        }
     }
     // BB_RESIDENCY_MIX=1: bindings per kind (none, in place, mirror, mixed) and written, per 2 s.
     static const bool mix_stats = [] {
@@ -154,20 +229,21 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         // range its blocks in VRAM, eligible, dynamic and with unannounced bytes.
         static const bool mix_top = bb_env("BB_RESIDENCY_MIX")[0] == '2';
         if (mix_top && (resolution.kind == Kind::InPlace || resolution.kind == Kind::Mixed)) {
-            static std::map<std::tuple<VAddr, u64, bool, int>, u64> top;
+            // With the shader binding it (bind_shader: compute, or a draw's vertex shader).
+            static std::map<std::tuple<VAddr, u64, bool, int, u64>, u64> top;
             static u32 top_printed = 0;
-            top[{address, size, is_written, int(resolution.kind)}] += size;
+            top[{address, size, is_written, int(resolution.kind), bind_shader}] += size;
             const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
             if (second - top_printed >= 4) {
                 top_printed = second;
-                std::vector<std::pair<u64, std::tuple<VAddr, u64, bool, int>>> sorted;
+                std::vector<std::pair<u64, std::tuple<VAddr, u64, bool, int, u64>>> sorted;
                 for (const auto& [key, total] : top) {
                     sorted.emplace_back(total, key);
                 }
                 std::ranges::sort(sorted, std::greater{});
                 for (size_t i = 0; i < std::min<size_t>(sorted.size(), 12); ++i) {
                     const auto& [total, key] = sorted[i];
-                    const auto& [a, s, w, kind] = key;
+                    const auto& [a, s, w, kind, shader] = key;
                     u64 vram = 0, eligible = 0, dynamic = 0, unknown = 0;
                     for (u64 b = a >> block_shift; b <= (a + s - 1) >> block_shift; ++b) {
                         if (Layer().AnyValid(b, b + 1)) {
@@ -180,11 +256,12 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
                             ++unknown;
                         }
                     }
-                    std::printf("Layer top: %#llx+%#llx %s %s, %llu MiB in 4 s; blocks: VRAM %llu, "
-                                "eligible %llu, dynamic %llu, unannounced %llu\n",
+                    std::printf("Layer top: %#llx+%#llx %s %s by %016llx, %llu MiB in 4 s; blocks: "
+                                "VRAM %llu, eligible %llu, dynamic %llu, unannounced %llu\n",
                                 (unsigned long long)a, (unsigned long long)s,
                                 kind == int(Kind::Mixed) ? "mixed" : "in place",
-                                w ? "written" : "read", (unsigned long long)(total >> 20),
+                                w ? "written" : "read", (unsigned long long)shader,
+                                (unsigned long long)(total >> 20),
                                 (unsigned long long)vram, (unsigned long long)eligible,
                                 (unsigned long long)dynamic, (unsigned long long)unknown);
                 }
@@ -289,6 +366,12 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
             }
             LayerMakeVolatile(unknown);
             resolution = Layer().Resolve(address, size);
+            // BB_LAYER_MERGE_WRITTEN: the blocks just moved (edges) may sit in a mirror of their
+            // own, beside the rest's: merged as above, else the range is mixed and goes in place.
+            if (resolution.kind == Kind::Mixed && is_written && merge_written &&
+                LayerMergeAcross(first, end)) {
+                resolution = Layer().Resolve(address, size);
+            }
         }
     }
     if (is_written && resolution.kind == Kind::Mirror && layer_volatile.Overlaps(first, end)) {
@@ -366,6 +449,61 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         // GPU's data there copied back first). Read: only the GPU's data is copied back; the
         // blocks stay in VRAM for the bindings that lie whole in their mirror.
         if (is_written) {
+            // BB_LAYER_WRITE_LOG: which written ranges become dynamic, and why (before the
+            // demotion below moves their blocks in place).
+            if (resolution.kind == Kind::Mixed || layer_write_bounces.Overlaps(first, end)) {
+                static const bool dyn_log = bb_env("BB_LAYER_WRITE_LOG") != nullptr;
+                static std::map<VAddr, u32> dyn_told; // at most 12 lines per range, 256 ranges
+                if (dyn_log && !dynamic_blocks.Contains(first, end) &&
+                    (dyn_told.size() < 256 || dyn_told.contains(address)) &&
+                    dyn_told[address]++ < 12) {
+                    // Per block: V in VRAM, W watchable (else why), C CPU-marked, H CPU-hot,
+                    // D dynamic, . none (the first and last 4, the middle counted).
+                    const auto state = [&](u64 b) {
+                        std::string s;
+                        s += Layer().AnyValid(b, b + 1) ? 'V' : '-';
+                        if (LayerWatchable(b)) {
+                            s += 'W';
+                        } else {
+                            // Why not: f watch failed, v volatile, d dynamic, s no in-place
+                            // source, m the mapping (a CPU write could miss the trap), o off.
+                            int prot = 0, type = -1;
+                            uintptr_t vma_end = 0;
+                            const VAddr at = b << block_shift;
+                            s += !LayerWatchEnabled()                              ? 'o'
+                                 : layer_watch_failed.Contains(b, b + 1)           ? 'f'
+                                 : layer_volatile.Contains(b, b + 1)               ? 'v'
+                                 : dynamic_blocks.Contains(b)                      ? 'd'
+                                 : !Layer().ResolveInPlace(at, block_size)         ? 's'
+                                 : !runtime_memory_vma_info(at, &prot, &type, &vma_end) ||
+                                           ((prot & 0x2) && vma_end < at + block_size)
+                                     ? 'm'
+                                     : '?';
+                        }
+                        s += layer_cpu_blocks.Overlaps(b, b + 1) ? 'C' : '-';
+                        s += layer_cpu_hot.Contains(b, b + 1) ? 'H' : '-';
+                        s += dynamic_blocks.Contains(b) ? 'D' : '-';
+                        return s;
+                    };
+                    std::string blocks;
+                    u64 in_vram = 0;
+                    for (u64 b = first; b < end; ++b) {
+                        in_vram += Layer().AnyValid(b, b + 1);
+                        if (b < first + 4 || b + 4 >= end) {
+                            blocks += fmt::format(" {:#x}:{}", b << block_shift, state(b));
+                        }
+                    }
+                    std::printf("Layer dynamic: %#llx+%#llx written by %016llx: %s, VRAM writes "
+                                "%s, CPU-marked blocks %s; %llu of %llu blocks in VRAM;%s\n",
+                                (unsigned long long)address, (unsigned long long)size,
+                                (unsigned long long)bind_shader,
+                                resolution.kind == Kind::Mixed ? "mixed" : "second bounce",
+                                vram_allowed ? "allowed" : "refused",
+                                layer_cpu_blocks.Overlaps(first, end) ? "yes" : "no",
+                                (unsigned long long)in_vram, (unsigned long long)(end - first),
+                                blocks.c_str());
+                }
+            }
             LayerDemote(first, end, true, resolution.kind == Kind::Mirror ? 0 : 1);
             // The GPU writes this range in place: its blocks stay in place (moving them back
             // would only bring them here again; the arena mixed them). All in one mirror: from

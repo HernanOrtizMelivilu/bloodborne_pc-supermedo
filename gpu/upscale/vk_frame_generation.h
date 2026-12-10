@@ -29,6 +29,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -192,6 +193,15 @@ private:
     bool reset_next = true;
     u64 scene_id = 0;        ///< the captured scene's frame id (its Prepare's and Dispatch's)
     bool scene_reset = true; ///< it starts over (nothing before it to interpolate from)
+    /// BB_FRAME_GEN_SKIP=1: no frames generated while the game's own rate is above what the
+    /// monitor can show with them (refresh / (generated + 1)): they would be dropped and their
+    /// GPU time only pushes the real frames past a vblank (SkipGeneration).
+    bool SkipGeneration(u32 count);
+    bool skip_active = false;  ///< generation paused now
+    u32 skip_streak = 0;       ///< frames in a row past the threshold that would switch it
+    bool resume_reset = false; ///< the first generation after a pause starts over
+    std::chrono::steady_clock::time_point skip_last{};
+    double skip_interval_ms = 0.0; ///< the game's frame interval, smoothed
     /// A frame's inputs. Asynchronous: two sets, the compute queue may still read the last
     /// frame's while this one's are copied (`compute_value`: its interpolation's).
     struct Inputs {

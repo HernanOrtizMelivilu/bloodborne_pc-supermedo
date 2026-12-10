@@ -490,8 +490,17 @@ void BufferCache::LayerExpireCpuMarks(VAddr address, u64 size) {
     if (seconds == 0) {
         return;
     }
-    const u64 first = (address + block_size - 1) >> block_shift; // whole blocks only
-    const u64 end = (address + size) >> block_shift;
+    // BB_LAYER_EXPIRE_EDGES (default on, =0 off): the blocks at the write's edges too. With whole blocks only, a
+    // binding that starts inside a block kept that block's mark for good, and one marked block
+    // keeps the whole write in place (LayerGpuWriteToVram): Bloodborne's particle pool
+    // (0x10a3d30010 + 2816 KiB, cs 2da7fe60) was written over the bus at ~220 MB/s, 0.9 ms of GPU
+    // a frame in the Gascoigne fight area; the CPU never touched it after the GPU
+    // (BB_LAYER_PROBE, 2026-12-03). The edge blocks follow the same rules (recent, hot, dynamic,
+    // watched keep the mark); a later CPU write is caught by the VRAM copy's trap, as for any block.
+    static const bool edges = !bb_env_off("BB_LAYER_EXPIRE_EDGES");
+    const u64 first = edges ? address >> block_shift
+                            : (address + block_size - 1) >> block_shift; // whole blocks only
+    const u64 end = edges ? ((address + size - 1) >> block_shift) + 1 : (address + size) >> block_shift;
     static std::array<std::atomic<u64>, 5> expire_kept{}; // recent, hot, dynamic, watched, partial
     static std::atomic<u32> told_second{0};
     static const bool mark_log = bb_env("BB_LAYER_MARK_LOG") != nullptr;
@@ -563,6 +572,40 @@ bool BufferCache::LayerGpuWriteToVram(VAddr address, u64 size) {
     }
     // BB_LAYER_WRITE_LOG=1 (diagnostics): large GPU writes kept in place, and the images near them.
     static const bool log = bb_env("BB_LAYER_WRITE_LOG") != nullptr;
+    if (log && !vram) {
+        // By shader: which ones write into the game's memory (over the bus), every 10 s. The
+        // bytes are the bindings' sizes, as in "GPU writes kept in place".
+        struct Kept {
+            u64 bytes = 0, binds = 0, cpu = 0, largest = 0;
+            VAddr largest_at = 0;
+        };
+        static std::unordered_map<u64, Kept> by_shader;
+        static auto last = std::chrono::steady_clock::now();
+        Kept& k = by_shader[bind_shader];
+        k.bytes += size;
+        ++k.binds;
+        k.cpu += cpu_blocks ? size : 0;
+        if (size > k.largest) {
+            k.largest = size;
+            k.largest_at = address;
+        }
+        if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(10)) {
+            last = now;
+            std::vector<std::pair<u64, Kept>> top(by_shader.begin(), by_shader.end());
+            std::sort(top.begin(), top.end(),
+                      [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+            std::string line;
+            for (size_t i = 0; i < top.size() && i < 8; ++i) {
+                const Kept& t = top[i].second;
+                line += fmt::format("{}{:016x} {} MiB in {} bindings ({} MiB on CPU-written blocks; "
+                                    "largest {:#x}+{} KiB)",
+                                    i ? "; " : " ", top[i].first, t.bytes >> 20, t.binds,
+                                    t.cpu >> 20, t.largest_at, t.largest >> 10);
+            }
+            std::printf("Layer writes in place by shader (10 s):%s\n", line.c_str());
+            by_shader.clear();
+        }
+    }
     if (log && !vram && size >= (u64{1} << 20)) {
         static std::map<std::pair<VAddr, u64>, u32> seen;
         if (seen.size() < 64 && seen[{address, size}]++ == 0) {

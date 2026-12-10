@@ -119,6 +119,9 @@ const char* AspectKey(int aspect);
 /// The monitor the game's window is on (window.cpp): Auto follows it. 0x0 until known.
 void SetMonitor(int width, int height);
 OutputSize Monitor();
+/// The refresh rate of that monitor's desktop mode (window.cpp), 0 until known.
+void SetMonitorHz(float hz);
+float MonitorHz();
 /// Auto resolved to the group nearest the monitor's aspect ratio (16:9 until it is known).
 int ResolvedAspect(int aspect);
 /// The output resolutions of an aspect ratio (Auto: the monitor's group and its own size).
